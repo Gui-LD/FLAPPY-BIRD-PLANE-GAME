@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Flappy Plane</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #12202e; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  canvas { display: block; background: #7ec8e3; touch-action: none; image-rendering: auto; box-shadow: 0 8px 40px #0008; border-radius: 8px; }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="640"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const GROUND_H = 70;
+
+  // ---- Física e ajustes ----
+  const GRAVITY = 1500;      // px/s²
+  const IMPULSE = -440;      // px/s (impulso ao tocar)
+  const MAX_FALL = 700;
+  const SPEED = 170;         // velocidade horizontal dos obstáculos
+  const GAP = 170;           // abertura entre obstáculos
+  const OBST_W = 70;
+  const SPAWN_EVERY = 1.6;   // segundos
+
+  // ---- Áudio (Web Audio API, sem arquivos externos) ----
+  const audio = (() => {
+    let ac = null, master, musicGain, sfxGain, timer = null, muted = false, musicMuted = false;
+    let step = 0, nextTime = 0, playingMusic = false;
+    try {
+      muted = localStorage.getItem('flappyPlaneSfxMuted') === '1';
+      musicMuted = localStorage.getItem('flappyPlaneMusicMuted') === '1';
+    } catch (e) {}
+    const TEMPO = 140, STEP = 60 / TEMPO / 2;
+    const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+    const BASS = [45, 41, 48, 43];
+    const LEAD = [
+      69,72,76,72, 74,72,69,67,
+      72,69,65,69, 72,76,74,72,
+      76,72,67,72, 76,79,76,72,
+      74,71,67,71, 74,71,67,null
+    ];
+
+    function init() {
+      if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      ac = new AC();
+      master = ac.createGain(); master.gain.value = 1; master.connect(ac.destination);
+      musicGain = ac.createGain(); musicGain.gain.value = musicMuted ? 0 : 0.22; musicGain.connect(master);
+      sfxGain = ac.createGain(); sfxGain.gain.value = muted ? 0 : 0.5; sfxGain.connect(master);
+    }
+
+    function tone(freq, t, dur, type, vol, dest, slideTo) {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type; o.frequency.setValueAtTime(freq, t);
+      if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+      g.gain.setValueAtTime(vol, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      o.connect(g); g.connect(dest);
+      o.start(t); o.stop(t + dur + 0.02);
+    }
+    function noise(t, dur, vol, dest, hp) {
+      const len = Math.max(1, Math.floor(ac.sampleRate * dur));
+      const buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      const src = ac.createBufferSource(); src.buffer = buf;
+      const f = ac.createBiquadFilter(); f.type = hp ? 'highpass' : 'lowpass'; f.frequency.value = hp || 900;
+      const g = ac.createGain();
+      g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      src.connect(f); f.connect(g); g.connect(dest);
+      src.start(t);
+    }
+
+    function scheduleStep(i, t) {
+      const bar = Math.floor(i / 8) % 4, pos = i % 8;
+      const note = LEAD[i % 32];
+      if (note) tone(mtof(note), t, STEP * 0.9, 'square', 0.35, musicGain);
+      if (pos % 2 === 0) tone(mtof(BASS[bar]), t, STEP * 1.7, 'triangle', 0.9, musicGain);
+      if (pos % 2 === 1) noise(t, 0.04, 0.25, musicGain, 7000);
+      if (pos === 0 || pos === 4) noise(t, 0.09, 0.5, musicGain, 0);
+    }
+    function pump() {
+      if (!ac || !playingMusic) return;
+      while (nextTime < ac.currentTime + 0.2) { scheduleStep(step++, nextTime); nextTime += STEP; }
+    }
+
+    return {
+      init,
+      startMusic() {
+        if (!ac || playingMusic) return;
+        playingMusic = true; step = 0; nextTime = ac.currentTime + 0.05;
+        pump(); timer = setInterval(pump, 40);
+      },
+      stopMusic() { playingMusic = false; clearInterval(timer); timer = null; },
+      setPaused(p) { if (!ac) return; p ? ac.suspend() : ac.resume(); },
+      toggleSfx() {
+        muted = !muted;
+        try { localStorage.setItem('flappyPlaneSfxMuted', muted ? '1' : '0'); } catch (e) {}
+        if (ac) sfxGain.gain.value = muted ? 0 : 0.5;
+      },
+      toggleMusic() {
+        musicMuted = !musicMuted;
+        try { localStorage.setItem('flappyPlaneMusicMuted', musicMuted ? '1' : '0'); } catch (e) {}
+        if (ac) musicGain.gain.value = musicMuted ? 0 : 0.22;
+      },
+      isSfxMuted: () => muted,
+      isMusicMuted: () => musicMuted,
+      flap() {
+        if (!ac) return; const t = ac.currentTime;
+        tone(320, t, 0.12, 'square', 0.25, sfxGain, 640);
+        noise(t, 0.08, 0.15, sfxGain, 2500);
+      },
+      score() {
+        if (!ac) return; const t = ac.currentTime;
+        tone(988, t, 0.08, 'square', 0.25, sfxGain);
+        tone(1319, t + 0.08, 0.18, 'square', 0.25, sfxGain);
+      },
+      hit() {
+        if (!ac) return; const t = ac.currentTime;
+        noise(t, 0.35, 0.9, sfxGain, 0);
+        tone(220, t, 0.5, 'sawtooth', 0.4, sfxGain, 40);
+      }
+    };
+  })();
+
+  // ---- Estado ----
+  let state = 'ready';       // ready | playing | over
+  let paused = false;
+  let plane, obstacles, clouds, score, best = 0, spawnTimer, groundX, deadTimer;
+
+  try { best = +localStorage.getItem('flappyPlaneBest') || 0; } catch (e) {}
+
+  function reset() {
+    plane = { x: 120, y: H / 2 - 20, w: 44, h: 22, vy: 0, angle: 0 };
+    obstacles = [];
+    score = 0;
+    spawnTimer = SPAWN_EVERY - 0.8;
+    groundX = 0;
+    deadTimer = 0;
+    if (!clouds) {
+      clouds = Array.from({ length: 6 }, () => ({
+        x: Math.random() * W, y: 30 + Math.random() * 300,
+        s: 0.6 + Math.random() * 0.9
+      }));
+    }
+  }
+
+  function flap() {
+    if (paused) return;
+    audio.init();
+    if (state === 'ready') { state = 'playing'; audio.startMusic(); }
+    if (state === 'playing') { plane.vy = IMPULSE; audio.flap(); }
+    else if (state === 'over' && deadTimer > 0.5) { reset(); state = 'ready'; }
+  }
+
+  // ---- Obstáculos (todos são conjuntos de retângulos) ----
+  const FLOOR = H - GROUND_H;
+
+  function pickType() {
+    if (score < 3) return 'tower';           // começa fácil
+    const r = Math.random();
+    return r < 0.35 ? 'tower' : r < 0.6 ? 'moving' : r < 0.8 ? 'block' : 'double';
+  }
+
+  function spawnObstacle() {
+    const type = pickType();
+    const o = { type, x: W + 10, w: OBST_W, phase: Math.random() * 6, passed: false, p: {}, rects: [] };
+    const mk = (kind, color) => ({ x: o.x, y: 0, w: o.w, h: 0, kind, color });
+
+    if (type === 'tower') {
+      const gap = Math.max(150, 190 - score * 2) + Math.random() * 20;
+      o.p = { gap, gapY: 80 + gap / 2 + Math.random() * (FLOOR - gap - 160) };
+      o.rects = [mk('top', '#d9534f'), mk('bottom', '#d9534f')];
+    } else if (type === 'moving') {
+      const gap = 185, amp = 45;
+      o.p = { gap, amp, base: gap / 2 + amp + 35 + Math.random() * (FLOOR - gap - 2 * amp - 70) };
+      o.rects = [mk('top', '#f0ad4e'), mk('bottom', '#f0ad4e')];
+    } else if (type === 'block') {
+      o.w = 100;
+      o.p = { y: 140 + Math.random() * 200 };       // passe por cima ou por baixo
+      o.rects = [Object.assign(mk('block', '#34495e'), { w: 100, h: 90 })];
+    } else { // double: duas aberturas separadas por um bloco no meio
+      o.p = { top: 90 + (Math.random() * 50 - 25), gap: 150, mid: 100 };
+      o.rects = [mk('top', '#8e44ad'), mk('mid', '#8e44ad'), mk('bottom', '#8e44ad')];
+    }
+    layout(o);
+    obstacles.push(o);
+  }
+
+  function layout(o) {
+    const p = o.p, [a, b, c] = o.rects;
+    if (o.type === 'tower' || o.type === 'moving') {
+      const cy = o.type === 'moving' ? p.base + Math.sin(o.phase) * p.amp : p.gapY;
+      a.y = 0; a.h = cy - p.gap / 2;
+      b.y = cy + p.gap / 2; b.h = FLOOR - b.y;
+    } else if (o.type === 'block') {
+      a.y = p.y;
+    } else {
+      a.y = 0; a.h = p.top;
+      b.y = p.top + p.gap; b.h = p.mid;
+      c.y = b.y + b.h + p.gap; c.h = FLOOR - c.y;
+    }
+    o.rects.forEach(r => r.x = o.x);
+  }
+
+  // ---- Colisão por retângulos (AABB) ----
+  function rectsOverlap(a, b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+  function planeBox() {
+    // hitbox um pouco menor que o desenho, mais justa para o jogador
+    return { x: plane.x + 4, y: plane.y + 3, w: plane.w - 8, h: plane.h - 6 };
+  }
+
+  function die() {
+    state = 'over';
+    deadTimer = 0;
+    audio.stopMusic();
+    audio.hit();
+    if (score > best) {
+      best = score;
+      try { localStorage.setItem('flappyPlaneBest', best); } catch (e) {}
+    }
+  }
+
+  // ---- Atualização ----
+  function update(dt) {
+    clouds.forEach(c => { c.x -= 12 * c.s * dt; if (c.x < -100) { c.x = W + 40; c.y = 30 + Math.random() * 300; } });
+
+    if (state === 'ready') {
+      plane.y = H / 2 - 20 + Math.sin(performance.now() / 250) * 8;
+      groundX = (groundX - SPEED * dt) % 40;
+      return;
+    }
+
+    if (state === 'over') {
+      deadTimer += dt;
+      // avião cai até o chão
+      plane.vy = Math.min(plane.vy + GRAVITY * dt, MAX_FALL);
+      plane.y = Math.min(plane.y + plane.vy * dt, H - GROUND_H - plane.h);
+      plane.angle = Math.min(plane.angle + 4 * dt, 1.4);
+      return;
+    }
+
+    // playing
+    plane.vy = Math.min(plane.vy + GRAVITY * dt, MAX_FALL);
+    plane.y += plane.vy * dt;
+    plane.angle = Math.max(-0.5, Math.min(plane.vy / 600, 1.0));
+    groundX = (groundX - SPEED * dt) % 40;
+
+    spawnTimer += dt;
+    if (spawnTimer >= SPAWN_EVERY) { spawnTimer = 0; spawnObstacle(); }
+
+    for (const o of obstacles) {
+      o.x -= SPEED * dt;
+      o.phase += dt * 2.2;
+      layout(o);
+      if (!o.passed && o.x + o.w < plane.x) { o.passed = true; score++; audio.score(); }
+    }
+    obstacles = obstacles.filter(o => o.x + o.w > -10);
+
+    const box = planeBox();
+    if (box.y < 0) { plane.y = -3; plane.vy = 0; }               // teto
+    if (box.y + box.h >= H - GROUND_H) { plane.y = H - GROUND_H - plane.h; die(); return; } // chão
+    for (const o of obstacles) {
+      if (o.rects.some(r => rectsOverlap(box, r))) { die(); return; }
+    }
+  }
+
+  // ---- Desenho ----
+  function drawSky() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#5aa9e6'); g.addColorStop(1, '#bfe6f5');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(255,255,255,.85)';
+    clouds.forEach(c => {
+      const r = 18 * c.s;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, r, 0, 7);
+      ctx.arc(c.x + r, c.y - r * .5, r * 1.2, 0, 7);
+      ctx.arc(c.x + r * 2.2, c.y, r, 0, 7);
+      ctx.fill();
+    });
+  }
+
+  function drawObstacle(r) {
+    if (r.kind === 'block') {            // dirigível flutuante
+      ctx.fillStyle = r.color; ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.fillStyle = '#4a6278'; ctx.fillRect(r.x, r.y, r.w, 14);
+      ctx.fillStyle = '#e74c3c'; ctx.fillRect(r.x, r.y + r.h / 2 - 6, r.w, 12);
+      ctx.fillStyle = '#aee3f7';
+      for (let i = 0; i < 4; i++) ctx.fillRect(r.x + 12 + i * 22, r.y + r.h - 30, 12, 12);
+      ctx.fillStyle = '#222'; ctx.fillRect(r.x, r.y + r.h - 6, r.w, 6);
+      return;
+    }
+    ctx.fillStyle = '#5b6b7a'; ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.fillStyle = '#7a8c9c'; ctx.fillRect(r.x, r.y, 8, r.h);
+    ctx.fillStyle = '#44525e'; ctx.fillRect(r.x + r.w - 8, r.y, 8, r.h);
+    const cap = y => {
+      ctx.fillStyle = r.color; ctx.fillRect(r.x - 5, y, r.w + 10, 18);
+      ctx.fillStyle = '#fff';
+      for (let i = 0; i < 4; i++) ctx.fillRect(r.x - 5 + i * 20 + 5, y + 4, 10, 10);
+    };
+    if (r.kind !== 'bottom') cap(r.y + r.h - 18);   // ponta de baixo
+    if (r.kind !== 'top') cap(r.y);                 // ponta de cima
+  }
+
+  function drawGround() {
+    const y = H - GROUND_H;
+    ctx.fillStyle = '#8bc34a'; ctx.fillRect(0, y, W, 14);
+    ctx.fillStyle = '#c9a66b'; ctx.fillRect(0, y + 14, W, GROUND_H - 14);
+    ctx.fillStyle = '#b08d57';
+    for (let x = groundX; x < W; x += 40) ctx.fillRect(x, y + 14, 20, GROUND_H - 14);
+  }
+
+  function drawPlane() {
+    ctx.save();
+    ctx.translate(plane.x + plane.w / 2, plane.y + plane.h / 2);
+    ctx.rotate(plane.angle);
+    // cauda
+    ctx.fillStyle = '#c0392b';
+    ctx.beginPath(); ctx.moveTo(-22, -2); ctx.lineTo(-30, -14); ctx.lineTo(-14, -2); ctx.fill();
+    // fuselagem
+    ctx.fillStyle = '#e74c3c';
+    ctx.beginPath(); ctx.ellipse(0, 0, 22, 10, 0, 0, 7); ctx.fill();
+    // faixa
+    ctx.fillStyle = '#fff'; ctx.fillRect(-6, -9, 6, 18);
+    // cabine
+    ctx.fillStyle = '#aee3f7';
+    ctx.beginPath(); ctx.ellipse(6, -4, 7, 5, 0, 0, 7); ctx.fill();
+    // asa
+    ctx.fillStyle = '#a93226';
+    ctx.beginPath(); ctx.ellipse(-3, 6, 11, 4, 0.2, 0, 7); ctx.fill();
+    // hélice
+    const t = performance.now() / 40;
+    ctx.fillStyle = '#333'; ctx.fillRect(21, -2, 4, 4);
+    ctx.fillStyle = 'rgba(40,40,40,.6)';
+    ctx.fillRect(23, -12 * Math.abs(Math.sin(t)) - 1, 3, 24 * Math.abs(Math.sin(t)) + 2);
+    ctx.restore();
+  }
+
+  function text(str, x, y, size, color = '#fff', align = 'center') {
+    ctx.font = `bold ${size}px system-ui, sans-serif`;
+    ctx.textAlign = align;
+    ctx.lineWidth = Math.max(3, size / 8);
+    ctx.strokeStyle = '#0006';
+    ctx.strokeText(str, x, y);
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y);
+  }
+
+  function drawSoundButton(xRight, icon, off) {
+    ctx.save();
+    ctx.font = '26px system-ui, sans-serif'; ctx.textAlign = 'right';
+    ctx.globalAlpha = off ? 0.45 : 1;
+    ctx.fillStyle = '#fff'; ctx.fillText(icon, xRight, 40);
+    if (off) {
+      ctx.globalAlpha = 1; ctx.strokeStyle = '#ff4d4d'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(xRight - 30, 12); ctx.lineTo(xRight + 2, 44); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function draw() {
+    drawSky();
+    obstacles.forEach(o => o.rects.forEach(drawObstacle));
+    drawGround();
+    drawPlane();
+
+    if (state !== 'ready') text(score, W / 2, 80, 56);
+
+    if (state === 'ready') {
+      text('FLAPPY PLANE', W / 2, 170, 44, '#ffe066');
+      text('Toque, clique ou aperte ESPAÇO', W / 2, 330, 20);
+      text('para dar impulso', W / 2, 358, 20);
+      text('M = música  ·  S = efeitos', W / 2, 386, 16);
+      if (best) text('Recorde: ' + best, W / 2, 440, 20, '#ffe066');
+    }
+    if (state === 'over') {
+      ctx.fillStyle = '#0005'; ctx.fillRect(0, 0, W, H);
+      text('FIM DE JOGO', W / 2, 220, 44, '#ff6b6b');
+      text('Pontos: ' + score, W / 2, 290, 28);
+      text('Recorde: ' + best, W / 2, 330, 24, '#ffe066');
+      if (deadTimer > 0.5) text('Toque ou ESPAÇO para jogar de novo', W / 2, 400, 18);
+    }
+    // ícone de som (canto superior direito) — tecla M também alterna
+    drawSoundButton(W - 14, '🎵', audio.isMusicMuted());
+    drawSoundButton(W - 62, '🔊', audio.isSfxMuted());
+    if (paused) {
+      ctx.fillStyle = '#0007'; ctx.fillRect(0, 0, W, H);
+      text('PAUSADO', W / 2, H / 2, 40);
+      text('Aperte P para continuar', W / 2, H / 2 + 36, 18);
+    }
+  }
+
+  // ---- Loop ----
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min((now - last) / 1000, 0.05); // limita saltos de tempo
+    last = now;
+    if (!paused) update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ---- Entrada ----
+  window.addEventListener('keydown', e => {
+    if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); if (!e.repeat) flap(); }
+    else if (e.code === 'KeyP' && state === 'playing') { paused = !paused; audio.setPaused(paused); }
+    else if (e.code === 'KeyM') audio.toggleMusic();
+    else if (e.code === 'KeyS') audio.toggleSfx();
+  });
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    const px = (e.clientX - r.left) * W / r.width, py = (e.clientY - r.top) * H / r.height;
+    if (py < 56 && px > W - 52) { audio.toggleMusic(); return; }                 // botão de música
+    if (py < 56 && px > W - 100 && px <= W - 52) { audio.toggleSfx(); return; }  // botão de efeitos
+    flap();
+  });
+  window.addEventListener('blur', () => { if (state === 'playing') { paused = true; audio.setPaused(true); } });
+
+  // ---- Escala responsiva (mantém proporção) ----
+  function resize() {
+    const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+    canvas.style.width = W * s + 'px';
+    canvas.style.height = H * s + 'px';
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
